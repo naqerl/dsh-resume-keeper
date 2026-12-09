@@ -1,6 +1,14 @@
 # resume-keeper
 
+[![tests](https://img.shields.io/badge/tests-13%20passing-brightgreen?style=flat-square)](test)
+
 A DeepSeek Harness bundle that finds the work an exit interrupted and continues it.
+
+```bash
+# from a checkout of this repo
+plugin_manager install_bundle({ target: "/path/to/dsh-resume-keeper" })   # in DSH, or:
+dsh plugin add /path/to/dsh-resume-keeper --profile web
+```
 
 DSH keeps sessions, goals, schedules, kanban tasks and memory on disk, but nothing drives
 them again after the process dies: an interrupted turn stays interrupted, a half-run
