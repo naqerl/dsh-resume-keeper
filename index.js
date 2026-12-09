@@ -67,6 +67,8 @@ const DEFAULT_CONFIG = {
   attemptWindowHours: 6,
   /** Resume interrupted subagent child sessions on their own. */
   resumeChildren: false,
+  /** How long the client chip keeps showing the last sweep after it finished. */
+  lingerMs: 120000,
   /** Surface turns the human aborted (they are never resumed). */
   reportUserAborted: true,
   /** Register the agent-facing `resume_keeper` tool. */
@@ -105,6 +107,7 @@ function normalizeConfig(config) {
   merged.tailEvents = Math.round(numberOr(merged.tailEvents, DEFAULT_CONFIG.tailEvents, 20))
   merged.settleMs = Math.round(numberOr(merged.settleMs, DEFAULT_CONFIG.settleMs, 0))
   merged.attemptWindowHours = numberOr(merged.attemptWindowHours, DEFAULT_CONFIG.attemptWindowHours, 0)
+  merged.lingerMs = Math.round(numberOr(merged.lingerMs, DEFAULT_CONFIG.lingerMs, 0))
   return merged
 }
 
@@ -512,6 +515,7 @@ class Keeper {
     const directory = typeof cfg.dataDir === 'string' && cfg.dataDir.length > 0 ? cfg.dataDir : dataDir()
     this.ledger = new Ledger(path.join(directory, 'state.json'))
     this.emitter = new KeeperEmitter()
+    this.emitter.state.lingerMs = Number.isFinite(cfg.lingerMs) ? cfg.lingerMs : DEFAULT_CONFIG.lingerMs
     this.scanning = undefined
     this.started = false
     this.mode = 'boot'

@@ -111,7 +111,7 @@ POST /resume-keeper/api/resume   resume everything detected
 
 The bundle ships a Web client half (`client.js`, registered through `dsh.client`) that puts
 one chip at the sidebar foot beside Settings — the place the connection indicator uses. It
-appears while a boot scan is resuming and lingers 10 s afterwards:
+appears while a boot scan is resuming and stays for `lingerMs` afterwards:
 
 ```
 ● Resuming 1/3     N started / M interrupted, painted in the brand accent
@@ -119,7 +119,9 @@ appears while a boot scan is resuming and lingers 10 s afterwards:
 ```
 
 `N` increments as each continuation is queued; `M` is how many the boot scan classified as
-interrupted. The chip polls `/resume-keeper/api/emitter`, which is host-auth gated like every
+interrupted. The finished chip stays for `lingerMs` (2 min by default) because the browser
+is usually still reloading while a fast sweep runs — a 10 s window was invisible in
+practice. The chip polls `/resume-keeper/api/emitter`, which is host-auth gated like every
 other route. On a monochrome theme the accent falls back to a visible violet so the chip
 never disappears into gray. Verified in a headless browser: `Resuming 1/3` → `Resuming 2/3`
 → `Resumed 3/3`, 26 px pill next to Settings.
@@ -138,6 +140,7 @@ never disappears into gray. Verified in a headless browser: `Resuming 1/3` → `
     tailEvents: 400         # how much of each log to read
     maxAttempts: 2          # resume attempts per session before giving up
     maxResumes: 3           # turns one scan may resume (budget per sweep)
+    lingerMs: 120000        # how long the chip shows the finished sweep
     attemptWindowHours: 6   # attempts older than this are forgotten
     resumeChildren: false   # child sessions are reported, not driven
     reportUserAborted: true # keep human-stopped turns visible

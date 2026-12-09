@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-resume-keeper",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Detects work that a DeepSeek Harness exit interrupted \u2014 agent turns, subagents, workflows, kanban workers, scheduled deliveries, installs \u2014 and resumes it after restart with a continuation brief that verifies real state instead of trusting half-applied side effects. Ships a sidebar chip that counts resuming turns as N/M.",
   "type": "module",

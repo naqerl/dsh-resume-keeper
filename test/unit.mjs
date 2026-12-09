@@ -194,6 +194,9 @@ test('emitter: N starts at zero, grows per resume started, and M is the scan tot
 
   keeper.publishEmitter({ phase: 'idle', finishedAt: new Date().toISOString() })
   assert.equal(keeper.emitterState().phase, 'idle')
+  // The client chip reads lingerMs from this payload; it defaults to two minutes.
+  assert.equal(state.lingerMs, 120000)
+  assert.equal(keeper.emitterState().lingerMs, 120000)
   const seenBefore = seen.length
   assert.ok(seenBefore >= 4)
   stop()

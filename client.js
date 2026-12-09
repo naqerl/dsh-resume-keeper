@@ -14,7 +14,8 @@ window.__ModuleLoader__.load({
     /** How often the chip refreshes while it is mounted. */
     const POLL_MS = 1200
     /** How long the finished count stays visible before the chip disappears. */
-    const LINGER_MS = 10_000
+    /** Fallback until the host reports its configured chip linger. */
+    const DEFAULT_LINGER_MS = 120_000
 
     const CSS = `
 .rk-chip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:999px;font-size:11.5px;line-height:1;font-weight:600;letter-spacing:.01em;white-space:nowrap;cursor:default;user-select:none;color:var(--rk-accent,#7c5cff);background:color-mix(in srgb,var(--rk-accent,#7c5cff) 14%,transparent);border:1px solid color-mix(in srgb,var(--rk-accent,#7c5cff) 36%,transparent)}
@@ -98,7 +99,8 @@ window.__ModuleLoader__.load({
       const started = state?.started ?? 0
       const total = Math.max(state?.total ?? 0, started)
       const finishedAt = state?.finishedAt === undefined ? Number.NaN : Date.parse(state.finishedAt)
-      const recent = Number.isFinite(finishedAt) && Date.now() - finishedAt < LINGER_MS
+      const lingerMs = Number.isFinite(state?.lingerMs) && state.lingerMs >= 0 ? state.lingerMs : DEFAULT_LINGER_MS
+      const recent = Number.isFinite(finishedAt) && Date.now() - finishedAt < lingerMs
       const visible = running || (recent && started > 0)
       if (!visible) return null
 
