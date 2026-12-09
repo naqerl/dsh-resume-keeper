@@ -138,7 +138,7 @@ never disappears into gray. Verified in a headless browser: `Resuming 1/3` → `
     maxAgeHours: 24         # never resume work older than this
     maxSessions: 400        # scan at most this many stored sessions
     tailEvents: 400         # how much of each log to read
-    maxAttempts: 2          # resume attempts per session before giving up
+    maxAttempts: 2          # attempts on the same turn; progress forgives them
     maxResumes: 3           # turns one scan may resume (budget per sweep)
     lingerMs: 120000        # how long the chip shows the finished sweep
     attemptWindowHours: 6   # attempts older than this are forgotten
@@ -182,6 +182,10 @@ node --test test/unit.mjs test/harness.mjs
   session is detected and continued through `sessionController.resolveAgent` +
   `agent.followup`, that a live session is never listed or resumed, and that a second boot
   in the same process is treated as a reload and reports instead of resuming twice.
+
+`maxAttempts` bounds attempts on *the same* turn: once the log shows a later turn the
+session made progress, the counter is forgiven, so a session that survives many restarts
+is not eventually abandoned. Records written before turn tracking are forgiven once.
 
 Real v4 logs cannot be hand-built (the persistence layer validates lifecycle relationships
 on read), so the harness uses synthetic tails and live verification against a running

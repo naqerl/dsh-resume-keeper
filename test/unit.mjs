@@ -203,3 +203,25 @@ test('emitter: N starts at zero, grows per resume started, and M is the scan tot
   keeper.publishEmitter({ phase: 'idle' })
   assert.equal(seen.length, seenBefore, 'unsubscribed listeners are not called')
 })
+
+test('attempts are forgiven once the log advanced past the turn they were spent on', async () => {
+  const { effectiveAttempts, decide, __test } = await import('../index.js')
+  const analysis = { lastTurn: 19, turns: 19, open: false, endReason: 'interrupted', lastEventAt: Date.now() }
+  const cfg = { maxAgeHours: 1, maxAttempts: 2, resumeChildren: false }
+
+  // Two attempts on turn 18, and the session has since run turn 19: not a failure.
+  const forgiven = effectiveAttempts({ count: 2, at: new Date().toISOString(), turn: 18 }, analysis)
+  assert.equal(forgiven.count, 0)
+  const resumed = decide({ analysis, cfg, now: Date.now(), live: false, attempts: forgiven, child: false })
+  assert.equal(resumed.action, 'resume')
+
+  // Two attempts on the very turn that keeps dying: capped until it moves.
+  const sameTurn = effectiveAttempts({ count: 2, turn: 19 }, analysis)
+  const capped = decide({ analysis, cfg, now: Date.now(), live: false, attempts: sameTurn, child: false })
+  assert.equal(capped.status, 'capped')
+
+  // Records from before the turn was tracked cannot be judged: forgiven once.
+  const legacy = effectiveAttempts({ count: 2, at: new Date().toISOString() }, analysis)
+  assert.equal(legacy.count, 0)
+  assert.equal(legacy.forgiven, 2)
+})

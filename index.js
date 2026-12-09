@@ -59,7 +59,7 @@ const DEFAULT_CONFIG = {
   maxSessions: 400,
   /** Tail size read per session. */
   tailEvents: 400,
-  /** Resume attempts allowed per session inside the window. */
+  /** Resume attempts allowed per session for the same turn; progress forgives them. */
   maxAttempts: 2,
   /** Turns one scan may resume; the rest stay recorded for a later sweep. */
   maxResumes: 3,
@@ -365,6 +365,24 @@ export function analyzeTail(events) {
 }
 
 /**
+ * Attempts that still count against the cap.
+ *
+ * A resume that actually produced a later turn was not a failure: when the log
+ * advanced past the turn an attempt was spent on, that attempt is forgiven so a
+ * session that survives many restarts is not eventually abandoned.
+ * @param record - stored attempt record, if any.
+ * @param analysis - current tail analysis.
+ * @returns the effective attempt record.
+ */
+export function effectiveAttempts(record, analysis) {
+  if (record === undefined || record === null) return { count: 0 }
+  // Records written before `turn` existed cannot be judged against a turn: forgive once.
+  if (!Number.isFinite(record.turn)) return { count: 0, forgiven: record.count }
+  if (analysis.lastTurn > record.turn) return { count: 0, forgiven: record.count }
+  return record
+}
+
+/**
  * Decide what to do with one interrupted session.
  *
  * Detection is expressed as conditions over the observed log, never as a list
@@ -381,7 +399,11 @@ export function decide(input) {
     return { action: 'skip', status: 'stale', reason: `last activity ${Math.round(age / 3600_000)}h ago` }
   }
   if (attempts.count >= cfg.maxAttempts) {
-    return { action: 'skip', status: 'capped', reason: `${attempts.count} resume attempt(s) already spent` }
+    return {
+      action: 'skip',
+      status: 'capped',
+      reason: `${attempts.count} resume attempt(s) spent on turn ${attempts.turn ?? '?'} and it has not moved`,
+    }
   }
   if (child && !cfg.resumeChildren) {
     return { action: 'report', status: 'reported', reason: 'interrupted child session; its parent owns the retry' }
@@ -723,7 +745,7 @@ class Keeper {
         && (analysis.lastEventAt ?? 0) >= previousStart - 60_000
       if (!known && !young && !duringCrash) continue
       report.inspected += 1
-      const attempts = state.attempts[sessionId] ?? { count: 0 }
+      const attempts = effectiveAttempts(state.attempts[sessionId], analysis)
       const journalled = Object.values(carriedCalls).filter(call => call.session === sessionId)
       const decision = decide({
         analysis,
@@ -764,7 +786,7 @@ class Keeper {
         continue
       }
       await this.ledger.update(next => {
-        next.attempts[sessionId] = { count: (next.attempts[sessionId]?.count ?? 0) + 1, at: new Date(now).toISOString() }
+        next.attempts[sessionId] = { count: attempts.count + 1, at: new Date(now).toISOString(), turn: analysis.lastTurn }
       })
       try {
         const agent = await this.attach(sessionId)
@@ -837,7 +859,7 @@ class Keeper {
     const snapshot = (typeof this.ctx.sessionPersistence.stat === 'function'
       ? await this.ctx.sessionPersistence.stat(sessionId)
       : undefined) ?? {}
-    const attempts = this.ledger.state.attempts[sessionId] ?? { count: 0 }
+    const attempts = effectiveAttempts(this.ledger.state.attempts[sessionId], analysis)
     const decision = decide({
       analysis,
       cfg: this.cfg,
@@ -863,7 +885,7 @@ class Keeper {
       detectedAt: new Date().toISOString(),
     }
     await this.ledger.update(next => {
-      next.attempts[sessionId] = { count: (next.attempts[sessionId]?.count ?? 0) + 1, at: new Date().toISOString() }
+      next.attempts[sessionId] = { count: attempts.count + 1, at: new Date().toISOString(), turn: analysis.lastTurn }
     })
     try {
       const agent = await this.attach(sessionId)
@@ -967,6 +989,16 @@ export function resumeMessage(input) {
 }
 
 /**
+ * JSON-clean copy: the host rejects a tool result that is not lossless JSON, and
+ * ledger records legitimately carry `undefined` (an unrecorded turn, a missing title).
+ * @param value - any tool result.
+ * @returns the same value with `undefined` members dropped.
+ */
+function plain(value) {
+  return JSON.parse(JSON.stringify(value))
+}
+
+/**
  * Register the agent-facing control tool.
  * @param keeper - runtime.
  */
@@ -1000,8 +1032,8 @@ function registerTool(keeper) {
     },
     async execute(args) {
       const action = typeof args?.action === 'string' ? args.action : 'status'
-      if (action === 'status') return keeper.status()
-      if (action === 'scan') return keeper.scan({ resume: false, reason: 'tool' })
+      if (action === 'status') return plain(keeper.status())
+      if (action === 'scan') return plain(await keeper.scan({ resume: false, reason: 'tool' }))
       if (action === 'dismiss') {
         const sessionId = typeof args?.sessionId === 'string' ? args.sessionId : undefined
         if (sessionId === undefined) return { ok: false, detail: 'sessionId is required to dismiss' }
@@ -1013,12 +1045,12 @@ function registerTool(keeper) {
       }
       const sessionId = typeof args?.sessionId === 'string' ? args.sessionId : undefined
       if (sessionId === undefined) {
-        const report = await keeper.scan({ resume: true, reason: 'tool' })
+        const report = plain(await keeper.scan({ resume: true, reason: 'tool' }))
         return { ok: true, ...report }
       }
       try {
         const unit = await keeper.resumeSession(sessionId)
-        return { ok: true, detail: `queued continuation for ${sessionId}`, unit }
+        return { ok: true, detail: `queued continuation for ${sessionId}`, unit: plain(unit) }
       } catch (error) {
         return { ok: false, detail: String(error?.message ?? error) }
       }
