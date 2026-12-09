@@ -1,0 +1,17 @@
+- insert:
+    - id: resume-keeper
+      name: '@local/dsh-resume-keeper'
+      config:
+        autoResume: true
+        onReload: report
+        settleMs: 1500
+        maxAgeHours: 24
+        maxSessions: 400
+        tailEvents: 400
+        maxAttempts: 2
+        maxResumes: 3
+        attemptWindowHours: 6
+        resumeChildren: false
+        reportUserAborted: true
+        tool: true
+        http: true

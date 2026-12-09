@@ -1,0 +1,42 @@
+{
+  "name": "@local/dsh-resume-keeper",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Detects work that a DeepSeek Harness exit interrupted \u2014 agent turns, subagents, workflows, kanban workers, scheduled deliveries, installs \u2014 and resumes it after restart with a continuation brief that verifies real state instead of trusting half-applied side effects. Ships a sidebar chip that counts resuming turns as N/M.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "icon.svg",
+    "test"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/unit.mjs test/harness.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/naqerl/dsh-resume-keeper.git"
+  },
+  "homepage": "https://github.com/naqerl/dsh-resume-keeper"
+}
