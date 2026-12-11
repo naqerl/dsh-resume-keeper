@@ -65,8 +65,8 @@ const DEFAULT_CONFIG = {
   maxResumes: 3,
   /** Window for the attempt cap. */
   attemptWindowHours: 6,
-  /** Resume interrupted subagent child sessions on their own. */
-  resumeChildren: false,
+  /** Resume interrupted subagent child sessions when no live/resuming parent owns the retry. */
+  resumeChildren: true,
   /** How long the client chip keeps showing the last sweep after it finished. */
   lingerMs: 120000,
   /** Surface turns the human aborted (they are never resumed). */
@@ -383,15 +383,87 @@ export function effectiveAttempts(record, analysis) {
 }
 
 /**
+ * Whether a stored session header describes a delegated child.
+ * @param header - session header from the persistence snapshot.
+ * @returns true for a subagent child session.
+ */
+export function isChildHeader(header) {
+  return header?.origin === 'subagent' || (header?.delegationDepth ?? 0) > 0
+}
+
+/**
+ * Precedence between an interrupted delegated child and the parent turn that
+ * spawned it.
+ *
+ * A child is only driven on its own when nothing above it can re-dispatch the
+ * work: a live parent, a parent whose continuation an earlier sweep already
+ * queued for the same turn, and a parent this sweep is about to resume all
+ * remain the owner. A dead, completed, stale, capped, failed, or human-stopped
+ * parent cannot re-dispatch, so the child becomes the retry target. The
+ * `resumeChildren: false` escape hatch restores the old report-only behaviour.
+ *
+ * @param input - `child`, the effective config, and optional parent facts
+ *   (`{ sessionId, live }`, `{ sessionId, pending, turn }`, or
+ *   `{ sessionId, resumable, turn }`).
+ * @returns a report decision when the parent owns the retry, otherwise undefined.
+ */
+export function childPrecedence(input) {
+  const { child, cfg, parent } = input
+  if (child !== true) return undefined
+  if (cfg.resumeChildren === false) {
+    return {
+      action: 'report',
+      status: 'reported',
+      reason: 'interrupted child session; its parent owns the retry (resumeChildren is false)',
+    }
+  }
+  if (parent === undefined || parent === null) return undefined
+  if (parent.live === true) {
+    return {
+      action: 'report',
+      status: 'reported',
+      reason: `parent session ${parent.sessionId} is live in this process; it owns the retry`,
+    }
+  }
+  if (parent.pending === true) {
+    return {
+      action: 'report',
+      status: 'reported',
+      reason: `parent session ${parent.sessionId} was already queued for turn ${parent.turn}; it owns the retry`,
+    }
+  }
+  if (parent.resumable === true) {
+    return {
+      action: 'report',
+      status: 'reported',
+      reason: `parent session ${parent.sessionId} is interrupted and resumable (turn ${parent.turn}); it owns the retry`,
+    }
+  }
+  return undefined
+}
+
+/**
  * Decide what to do with one interrupted session.
  *
  * Detection is expressed as conditions over the observed log, never as a list
- * of known-bad sessions.
- * @param input - analysis, snapshot metadata, config, and ledger facts.
+ * of known-bad sessions. Delegated children first yield to a parent that can
+ * still re-dispatch their turn (see {@link childPrecedence}).
+ * @param input - analysis, snapshot metadata, config, ledger facts, and child/parent facts.
  * @returns the decision.
  */
 export function decide(input) {
-  const { analysis, cfg, now, live, attempts, child } = input
+  const decision = decideBase(input)
+  if (decision.action !== 'resume' || input.child !== true) return decision
+  return childPrecedence(input) ?? decision
+}
+
+/**
+ * The decision table without child/parent precedence.
+ * @param input - analysis, config, and ledger facts.
+ * @returns the base decision.
+ */
+function decideBase(input) {
+  const { analysis, cfg, now, live, attempts } = input
   if (live) return { action: 'skip', status: 'live', reason: 'agent is live in this process' }
   if (analysis.turns === 0) return { action: 'skip', status: 'skipped', reason: 'session never started a turn' }
   const age = now - (analysis.lastEventAt ?? now)
@@ -404,9 +476,6 @@ export function decide(input) {
       status: 'capped',
       reason: `${attempts.count} resume attempt(s) spent on turn ${attempts.turn ?? '?'} and it has not moved`,
     }
-  }
-  if (child && !cfg.resumeChildren) {
-    return { action: 'report', status: 'reported', reason: 'interrupted child session; its parent owns the retry' }
   }
   if (analysis.open) {
     return {
@@ -580,7 +649,8 @@ class Keeper {
   }
 
   /** Load the ledger and stamp this process, deciding boot vs reload. */
-  async start() {    if (this.started) return
+  async start() {
+    if (this.started) return
     this.started = true
     await this.ledger.load()
     const previous = this.ledger.state.process
@@ -617,7 +687,7 @@ class Keeper {
       state.live[id] = {
         since: new Date().toISOString(),
         cwd: agent.session?.header?.cwd,
-        parent: agent.session?.header?.parentSessionId,
+        parent: agent.session?.header?.parentSession,
       }
     }).catch(() => undefined)
   }
@@ -664,6 +734,86 @@ class Keeper {
   }
 
   /**
+   * Emit one greppable line without letting logging break a resume.
+   * @param message - line text.
+   */
+  log(message) {
+    try {
+      const logger = typeof this.ctx.logger === 'function' ? this.ctx.logger('resume-keeper') : this.ctx.logger
+      if (logger !== undefined && typeof logger.info === 'function') logger.info(message)
+    } catch {
+      // A host without a logger is not an error.
+    }
+  }
+
+  /**
+   * Find the ancestor that still owns an interrupted child's retry.
+   *
+   * Walks the durable `parentSession` chain. An ancestor owns the re-dispatch
+   * when it is live, when an earlier sweep already queued the same turn, or when
+   * this sweep will resume it. A child ancestor that cannot own the retry passes
+   * the question further up, so a nested delegation resolves to the turn that
+   * really runs the child.
+   * @param parentSession - direct parent id from the child header.
+   * @param describe - async lookup of one stored session's facts.
+   * @param liveAgents - ids of agents live in this process.
+   * @param liveSessions - ids of sessions live in this process.
+   * @param seen - cycle guard.
+   * @returns owner facts, or undefined when no ancestor can re-dispatch.
+   */
+  async findOwner(parentSession, describe, liveAgents, liveSessions, seen = new Set()) {
+    const sessionId = parentSession
+    if (typeof sessionId !== 'string' || sessionId.length === 0 || seen.has(sessionId)) return undefined
+    seen.add(sessionId)
+    if (liveAgents.has(sessionId) || liveSessions.has(sessionId)) return { sessionId, live: true }
+    const facts = await describe(sessionId)
+    if (facts === undefined) return undefined
+    if (facts.queuedTurn !== undefined && facts.queuedTurn === facts.analysis.lastTurn) {
+      return { sessionId, pending: true, turn: facts.analysis.lastTurn }
+    }
+    if (facts.child === true) {
+      const ancestor = await this.findOwner(facts.header?.parentSession, describe, liveAgents, liveSessions, seen)
+      if (ancestor !== undefined) return ancestor
+    }
+    if (facts.decision.action === 'resume') return { sessionId, resumable: true, turn: facts.analysis.lastTurn }
+    return undefined
+  }
+
+  /**
+   * Facts about one stored session, for ancestor precedence on the explicit path.
+   * @param sessionId - durable session id.
+   * @returns facts, or undefined when the session is not stored or readable.
+   */
+  async describePersisted(sessionId) {
+    let snapshot
+    try {
+      snapshot = typeof this.ctx.sessionPersistence.stat === 'function'
+        ? await this.ctx.sessionPersistence.stat(sessionId)
+        : (await this.ctx.sessionPersistence.list()).find(item => item?.header?.id === sessionId)
+    } catch {
+      return undefined
+    }
+    if (snapshot?.header === undefined) return undefined
+    let analysis
+    try {
+      analysis = await this.tailAnalysis(snapshot)
+    } catch {
+      return undefined
+    }
+    if (analysis === undefined) return undefined
+    const attempts = effectiveAttempts(this.ledger.state.attempts[sessionId], analysis)
+    const decision = decide({ analysis, cfg: this.cfg, now: Date.now(), live: false, attempts, child: false })
+    const queued = this.ledger.state.units.find(unit => unit.sessionId === sessionId && unit.action === 'resume' && unit.status === 'queued')
+    return {
+      header: snapshot.header,
+      analysis,
+      decision,
+      child: isChildHeader(snapshot.header),
+      queuedTurn: queued?.turn,
+    }
+  }
+
+  /**
    * Inspect stored sessions and resume the ones an exit interrupted.
    * @param options - scan origin and whether resumes are allowed.
    * @returns the scan report.
@@ -700,6 +850,7 @@ class Keeper {
       inspected: 0,
       interrupted: 0,
       resumed: 0,
+      childResumes: 0,
       units: [],
       carriedLive: carriedLive.length,
       carriedCalls: Object.keys(carriedCalls).length,
@@ -720,6 +871,11 @@ class Keeper {
     const limit = Math.min(ordered.length, cfg.maxSessions)
     const previousBootAt = Date.parse(this.previous?.bootAt ?? '')
     const createdSince = Number.isFinite(previousBootAt) ? previousBootAt - 5 * 60_000 : undefined
+    // First pass: classify every in-scope session without touching the host, so a
+    // child's precedence sees what this sweep will do with its parent no matter
+    // which of the two the iteration reaches first.
+    /** @type {Array<{snapshot: object, sessionId: string, analysis: object, attempts: object, child: boolean, baseDecision: object}>} */
+    const candidates = []
     for (const snapshot of ordered.slice(0, limit)) {
       const sessionId = snapshot?.header?.id
       if (typeof sessionId !== 'string') continue
@@ -746,19 +902,47 @@ class Keeper {
       if (!known && !young && !duringCrash) continue
       report.inspected += 1
       const attempts = effectiveAttempts(state.attempts[sessionId], analysis)
+      const child = isChildHeader(snapshot.header)
+      const baseDecision = decide({ analysis, cfg, now, live: false, attempts, child: false })
+      candidates.push({ snapshot, sessionId, analysis, attempts, child, baseDecision })
+    }
+    const candidateById = new Map(candidates.map(candidate => [candidate.sessionId, candidate]))
+    // A continuation an earlier sweep queued still owns the turn it was queued
+    // for; only a log that advanced past that turn releases it. (This sweep has
+    // queued nothing yet, so every entry here is genuinely earlier.)
+    const queuedUnits = new Map()
+    for (const unit of state.units) {
+      if (unit?.action === 'resume' && unit?.status === 'queued' && typeof unit.sessionId === 'string') {
+        queuedUnits.set(unit.sessionId, unit)
+      }
+    }
+    const describeCandidate = async id => {
+      const candidate = candidateById.get(id)
+      if (candidate === undefined) return undefined
+      return {
+        header: candidate.snapshot.header,
+        analysis: candidate.analysis,
+        decision: candidate.baseDecision,
+        child: candidate.child,
+        queuedTurn: queuedUnits.get(id)?.turn,
+      }
+    }
+    // A parent outside this sweep's inspected window (maxSessions/maxAge) still
+    // decides precedence: read it on demand rather than let the child guess.
+    const describeOwner = async id => (await describeCandidate(id)) ?? this.describePersisted(id)
+    // Second pass: apply child/parent precedence, then record and drive.
+    for (const candidate of candidates) {
+      const { snapshot, sessionId, analysis, attempts, child } = candidate
       const journalled = Object.values(carriedCalls).filter(call => call.session === sessionId)
-      const decision = decide({
-        analysis,
-        cfg,
-        now,
-        live: false,
-        attempts,
-        child: snapshot.header?.origin === 'subagent' || (snapshot.header?.delegationDepth ?? 0) > 0,
-      })
+      const parent = child
+        ? await this.findOwner(snapshot.header?.parentSession, describeOwner, liveAgents, liveSessions)
+        : undefined
+      const decision = decide({ analysis, cfg, now, live: false, attempts, child, parent })
       if (decision.action === 'skip' && analysis.turns > 0 && decision.status === 'skipped' && analysis.endReason === 'completed') continue
       if (decision.action === 'skip' && decision.status === 'stale') continue
       const unit = {
         sessionId,
+        ...(child ? { child: true } : {}),
         cwd: snapshot.header?.cwd,
         title: snapshot.header?.title,
         action: decision.action,
@@ -798,6 +982,8 @@ class Keeper {
         // Durably commit the repaired log + queued continuation before reporting.
         if (agent.session !== undefined) await ctx.sessions.flush(agent.session).catch(() => undefined)
         report.resumed += 1
+        if (child) report.childResumes += 1
+        this.log(`queued continuation session=${sessionId} child=${child} turn=${analysis.lastTurn} reason=${JSON.stringify(decision.reason)}`)
         this.emitResumeStarted({
           sessionId,
           kind: unit.kind,
@@ -860,19 +1046,25 @@ class Keeper {
       ? await this.ctx.sessionPersistence.stat(sessionId)
       : undefined) ?? {}
     const attempts = effectiveAttempts(this.ledger.state.attempts[sessionId], analysis)
+    const child = isChildHeader(snapshot.header)
+    const parent = child
+      ? await this.findOwner(snapshot.header?.parentSession, id => this.describePersisted(id), liveAgents, liveSessions)
+      : undefined
     const decision = decide({
       analysis,
       cfg: this.cfg,
       now: Date.now(),
       live: false,
       attempts,
-      child: snapshot.header?.origin === 'subagent' || (snapshot.header?.delegationDepth ?? 0) > 0,
+      child,
+      parent,
     })
     if (decision.action !== 'resume') {
       throw new Error(`session ${sessionId} is not resumable: ${decision.reason}`)
     }
     const unit = {
       sessionId,
+      ...(child ? { child: true } : {}),
       cwd: snapshot.header?.cwd,
       title: snapshot.header?.title,
       action: decision.action,
@@ -894,6 +1086,7 @@ class Keeper {
       agent.followup(message)
       unit.queuedAt = new Date().toISOString()
       if (agent.session !== undefined) await this.ctx.sessions.flush(agent.session).catch(() => undefined)
+      this.log(`queued continuation session=${sessionId} child=${child} turn=${analysis.lastTurn} reason=${JSON.stringify(decision.reason)}`)
       this.emitResumeStarted({ sessionId, kind: unit.kind, total: 1, resumed: 1 })
     } catch (error) {
       unit.status = 'failed'
@@ -1171,4 +1364,4 @@ export function apply(ctx, config) {
  * Test-only handles. Not part of the plugin contract; the plugin's own surface
  * is `name`, `inject`, `apply`, and the exported analysis helpers above.
  */
-export const __test = Object.freeze({ Ledger, Keeper })
+export const __test = Object.freeze({ Ledger, Keeper, defaults: DEFAULT_CONFIG })
