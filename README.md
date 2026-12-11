@@ -1,6 +1,6 @@
 # resume-keeper
 
-[![tests](https://img.shields.io/badge/tests-13%20passing-brightgreen?style=flat-square)](test)
+[![tests](https://img.shields.io/badge/tests-21%20passing-brightgreen?style=flat-square)](test)
 
 A DeepSeek Harness bundle that finds the work an exit interrupted and continues it.
 
@@ -33,7 +33,7 @@ only acts on conditions that mean "the process stopped while this was in progres
 | `turn/end` reason `aborted` with cause `parent` | report (the parent owns the retry) |
 | `turn/end` reason `error`, `blocked`, `max-tokens` | report, leave for the human |
 | `turn/end` reason `completed` | not interrupted |
-| Interrupted child session (`origin: subagent` / `delegationDepth > 0`) | report unless `resumeChildren` |
+| Interrupted child session (`origin: subagent` / `delegationDepth > 0`) | **resume** unless a live, queued, or soon-to-be-resumed parent still owns the retry; report when `resumeChildren` is false |
 | No turn ever started | not interrupted |
 | Older than `maxAgeHours`, or `maxAttempts` already spent | skipped |
 
@@ -43,6 +43,26 @@ covers agent runs, subagent runs, workflows, installs, and the planning side of 
 and memory tooling. Side effects that a resumed turn can complete on its own — the
 `To-do → implementation agent` dispatch of a kanban task, a pending plugin install — resume
 with it; anything the host must do on its own schedule is reported, never forced.
+
+### Delegated children
+
+A `subagent` / `subagent_fork` / `workflow` child is an ordinary session with its own log,
+so an interrupted child can be re-attached and continued like any other turn. The child
+yields to its parent while the parent can still re-dispatch it, and is resumed only when
+the parent cannot:
+
+* parent live in this process → child `reported` (parent owns the retry);
+* parent already queued by an earlier sweep for the same turn → child `reported`;
+* parent interrupted and this sweep is about to resume it → child `reported`;
+* parent dead, completed, stale, capped, failed, or human-stopped → child **resumed**;
+* `resumeChildren: false` → child always `reported` (the old report-only behaviour).
+
+The precedence is computed in one helper (`childPrecedence`) over the durable
+`parentSession` chain, and the sweep classifies every session before driving any of them,
+so the result never depends on which of parent and child is iterated first. A nested child
+walks up the chain until it finds the turn that really runs the work. Child resumes are
+marked additively (`child: true` on the unit, `childResumes` in the sweep report), so the
+Web chip and `/resume-keeper/api` consumers that predate the field keep working.
 
 ## What it does on resume
 
@@ -142,7 +162,7 @@ never disappears into gray. Verified in a headless browser: `Resuming 1/3` → `
     maxResumes: 3           # turns one scan may resume (budget per sweep)
     lingerMs: 120000        # how long the chip shows the finished sweep
     attemptWindowHours: 6   # attempts older than this are forgotten
-    resumeChildren: false   # child sessions are reported, not driven
+    resumeChildren: true    # resume delegated children no parent can re-dispatch (false = old report-only)
     reportUserAborted: true # keep human-stopped turns visible
     tool: true              # register resume_keeper
     http: true              # register /resume-keeper/api
@@ -169,6 +189,9 @@ through a single write queue:
 
 A corrupt or missing ledger is not fatal — session logs remain the source of truth.
 
+A resumed child's unit carries `"child": true`; the last scan's report carries a
+`childResumes` counter next to `resumed`. Both are additive: older readers ignore them.
+
 ## Tests
 
 ```bash
@@ -176,7 +199,9 @@ node --test test/unit.mjs test/harness.mjs
 ```
 
 * `test/unit.mjs` — tail analysis and the full decision table on synthetic event arrays, the
-  continuation brief, and the ledger's durability/atomicity.
+  continuation brief, the ledger's durability/atomicity, and sweep-level child precedence:
+  orphaned child resumed, resumable parent resumed exactly once while the child is reported,
+  `resumeChildren: false` reported, and human-aborted child never resumed.
 * `test/harness.mjs` — the plugin mounted in a real cordis host with the real session store,
   fake host services: proves `resume_keeper` and the HTTP route register, that a crashed
   session is detected and continued through `sessionController.resolveAgent` +
